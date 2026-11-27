@@ -8,6 +8,7 @@ BinAngular3Spectrum, compute_angular3_spectrum, compute_angular3_spectrum_window
 compute_angular_normalization, compute_fkp_angular2_normalization, compute_fkp_angular2_shotnoise, compute_angular2_spectrum_window, compute_angular2_spectrum_mean)
 from .particle3 import compute_particle3, BinParticle3CorrelationPoles
 from .cov2 import compute_fkp2_covariance_window, compute_mesh2_covariance_window, compute_spectrum2_covariance
+from .cov_unified_tracer2 import compute_fkp2_unified_covariance_window, compute_unified_spectrum2_covariance, compute_unified_spectrum2_theory
 # Only the entry point: cov3's own `compute_fkp2_covariance_window` is a different object from
 # cov2's exported one above, and `compute_fkp3_covariance_window` is only useful together with it,
 # so both stay behind `from jaxpower.cov3 import ...`.
