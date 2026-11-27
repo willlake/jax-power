@@ -219,6 +219,11 @@ def compute_fkp2_unified_covariance_window(fkps, bin=None, los='local', fields=N
     with :math:`W_{cX} = \sum_i a_{ci} W_{iX}` the window of component :math:`c` (by default, the tracers themselves),
     and :math:`S_{XY} = \sum_i \bar{n}_{i,XY} w_{iX} w_{iY}` the shot noise of the objects common to :math:`X` and :math:`Y`.
 
+    As in :func:`jaxpower.cov2.compute_fkp2_covariance_window`, the shot noise is painted from the randoms, their :math:`w_{iX} w_{iY}`
+    scaled to the sum of those of the data. The randoms must then follow the data in the mean of :math:`w_{iX} w_{iY}`,
+    not only in that of the weights, everywhere: this fails if their weights include a completeness that modulates their density,
+    or weights of the data drawn from the whole footprint, when those of the data depend on the local completeness.
+
     Parameters
     ----------
     fkps : list, dict
@@ -354,10 +359,10 @@ def compute_fkp2_unified_covariance_window(fkps, bin=None, los='local', fields=N
                 masks[field, tracer] = split_particles(*[randoms] * 4, seed=[splits[tracer]], fields=[0] * 4, return_masks=True)
 
         def get_alpha(fkp, weights):
-            if isinstance(fkp, FKPField):
-                wsum = weights.sum()
-                return fkp.data.weights.sum() / jnp.where(wsum == 0., 1., wsum)
-            return 1.
+            # Scale the randoms of weights ``weights``, possibly a subsample, to the data; or to all the randoms if there is no data
+            total = fkp.data.weights.sum() if isinstance(fkp, FKPField) else fkp.weights.sum()
+            wsum = weights.sum()
+            return total / jnp.where(wsum == 0., 1., wsum)
 
         def paint(randoms, weights, alpha):
             mesh = randoms.clone(weights=weights).paint(**kwargs, out='real')
@@ -425,12 +430,13 @@ def compute_fkp2_unified_covariance_window(fkps, bin=None, los='local', fields=N
                 mask = masks[field1, tracer][islot]
                 if mask is not None: weights = weights * mask
                 if not bool(jnp.any(weights != 0.)): continue
-                alpha = 1.
                 if isinstance(fkp1, FKPField):
                     alpha = (fkp1.data.weights * fkp2.data.weights).sum()
                     if shotnoise_randoms:
                         alpha = alpha + get_alpha(fkp1, randoms1.weights) * get_alpha(fkp2, randoms2.weights) * fweights.sum()
-                    alpha = alpha / weights.sum()
+                else:  # no data: all the randoms
+                    alpha = fweights.sum()
+                alpha = alpha / weights.sum()
                 tmp = paint(randoms1, weights, alpha)
                 mesh = tmp if mesh is None else mesh + tmp
             return mesh
@@ -649,6 +655,11 @@ def compute_unified_spectrum2_covariance(window2, poles, delta=None, return_type
     weighted by the windows of their intersection, and the shot noise of the objects that :math:`X` and :math:`Y` share,
     for each tracer.
 
+    For the multipoles :math:`\ell \neq \ell'`, the clustering term of :math:`\mathrm{Cov}[P_\ell(k), P_{\ell'}(k')]` is not symmetric
+    in :math:`(k, k')`: :math:`\ell` goes with :math:`k` and :math:`\ell'` with :math:`k'`.
+    :func:`jaxpower.cov2.compute_spectrum2_covariance` returns its average with its transpose instead, so both agree for
+    :math:`\ell = \ell'` and for :math:`k = k'` only.
+
     Parameters
     ----------
     window2 : ObservableTree
@@ -763,10 +774,10 @@ def compute_unified_spectrum2_covariance(window2, poles, delta=None, return_type
                     coeff = 2 * (2 * ell1 + 1) * (2 * ell2 + 1) * (2 * q1 + 1) * (2 * q2 + 1) * (-1)**((q1 - q2) // 2)
                     for pair, wj in blocks.items():
                         for term1, term2 in dict.fromkeys([pair, pair[::-1]]):
-                            pk12 = pk1[term1][:, None] * pk2[term2] * wj
-                            # k <=> k'
-                            pk12 += pk2[term2][:, None] * pk1[term1] * wj.T
-                            cov_WW[quad][ill1][ill2] += coeff * pk12 / 2.
+                            # ell1, the power spectrum of term1 and the window multipole q1 go with k; ell2, term2 and q2 with k':
+                            # the block is not symmetric in (k, k') if ell1 != ell2. One power spectrum is taken at k, the other at k',
+                            # each one in turn: the sum is over both orders (term1, term2), which share the symmetrized window
+                            cov_WW[quad][ill1][ill2] += coeff * pk1[term1][:, None] * pk2[term2] * wj
                 del blocks
 
         # WS
@@ -809,6 +820,9 @@ def compute_unified_spectrum2_covariance(window2, poles, delta=None, return_type
             value[ifield1][ifield2] = np.block(cov[(fields[ifield1], fields[ifield2]) * 2])
             if ifield2 > ifield1:
                 value[ifield2][ifield1] = value[ifield1][ifield2].T
+            else:
+                # Cov[P_ell(k), P_ell'(k')] = Cov[P_ell'(k'), P_ell(k)]: the two are projected separately, and agree to numerical precision
+                value[ifield1][ifield2] = (value[ifield1][ifield2] + value[ifield1][ifield2].T) / 2.
         return CovarianceMatrix(observable=observable, value=np.block(value))
 
     covs = tuple(map(finalize, (cov_WW, cov_WS, cov_SS)))

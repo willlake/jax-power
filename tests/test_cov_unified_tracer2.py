@@ -1,3 +1,4 @@
+import itertools
 from pathlib import Path
 
 import numpy as np
@@ -6,7 +7,7 @@ from jax import random
 from jax import numpy as jnp
 
 from jaxpower import (MeshAttrs, FKPField, ParticleField, generate_uniform_particles, generate_gaussian_mesh, BinMesh2SpectrumPoles, compute_mesh2_spectrum,
-                      Mesh2SpectrumPole, Mesh2SpectrumPoles, compute_fkp2_covariance_window, compute_spectrum2_covariance, interpolate_window_function,
+                      Mesh2SpectrumPole, Mesh2SpectrumPoles, Mesh2CorrelationPole, Mesh2CorrelationPoles, compute_fkp2_covariance_window, compute_spectrum2_covariance, interpolate_window_function,
                       compute_fkp2_unified_covariance_window, compute_unified_spectrum2_covariance, compute_unified_spectrum2_theory)
 from jaxpower.types import ObservableTree, read
 
@@ -98,6 +99,21 @@ def test_unified_single_tracer():
     covs = compute_unified_spectrum2_covariance(compute_fkp2_unified_covariance_window(fkp.randoms, **kw), theory, return_type='list', delta=0.06)
     for cov, cov_ref in zip(covs, ref):
         assert_close(cov.value(), cov_ref.value())
+    # Randoms only, split: each subsample stands for all the randoms, as with data = randoms
+    # (jaxpower.cov2 does not rescale the subsamples: its WS and SS windows are then 4 and 16 times too large)
+    windows = [compute_fkp2_unified_covariance_window(randoms, split=42, **kw) for randoms in [fkp.randoms, FKPField(fkp.randoms, fkp.randoms)]]
+    assert np.allclose(windows[0].attrs['norm'], windows[1].attrs['norm'], rtol=1e-6)
+    for name in ['WW', 'WS', 'SW', 'SS']:
+        assert_close(windows[0].get(types=name).value(), windows[1].get(types=name).value())
+    # With many randoms per cell, the subsamples give what all the randoms give
+    dense = MeshAttrs(meshsize=8, boxsize=80., boxcenter=[40.] * 3)
+    positions = np.repeat((np.moveaxis(np.indices((8,) * 3), 0, -1).reshape(-1, 3) + 0.1) * 10., 256, axis=0)
+    kw_dense = dict(edges={'step': 5., 'max': 30.}, ells=(0,), los='z', resampler='ngp', interlacing=0)
+    windows = [compute_fkp2_unified_covariance_window(ParticleField(positions, attrs=dense), split=split, **kw_dense) for split in [None, 42]]
+    assert np.allclose(windows[1].attrs['norm'], windows[0].attrs['norm'], rtol=3e-2)
+    for name in ['WW', 'WS', 'SW', 'SS']:
+        zero_lag = [float(next(iter(window.get(types=name))).get(0).value()[0]) for window in windows]
+        assert np.allclose(zero_lag[1], zero_lag[0], rtol=3e-2), (name, zero_lag)
 
     # Two overlapping bins
     ref = compute_spectrum2_covariance(compute_fkp2_covariance_window(bins, fields=fields, shared=[('A', 'B')], **kw), theories, return_type='list', delta=0.06)
@@ -294,6 +310,136 @@ def test_unified_overlapping_bins():
     compute_fkp2_unified_covariance_window(cuts, fields=fields, shared=False, **kw)
 
 
+def get_gaussian_window(rperp, rpar, amplitude=1., s=None, ells=tuple(range(0, 17, 2))):
+    r"""
+    Multipoles of the window correlation :math:`A \exp[-s_\perp^2 / (4 R_\perp^2) - s_\parallel^2 / (4 R_\parallel^2)]`
+    at separations ``s`` (linear by default, with the volume of each shell), and its Fourier transform, a function of :math:`(q_\perp^2, q_\parallel)`.
+    """
+    from scipy.special import eval_legendre
+    kw = {}
+    if s is None:
+        s = np.arange(0.25, 500., 0.5)
+        kw.update(volume=4. * np.pi * s**2 * 0.5)
+    mu, wmu = np.polynomial.legendre.leggauss(256)  # the correlation is peaked along the line of sight at large separations
+    value = amplitude * np.exp(-s[:, None]**2 * ((1. - mu**2) / (4. * rperp**2) + mu**2 / (4. * rpar**2)))
+    poles = Mesh2CorrelationPoles([Mesh2CorrelationPole(s=s, num_raw=(2 * ell + 1) / 2. * value @ (wmu * eval_legendre(ell, mu)), norm=np.ones_like(s), ell=ell, **kw) for ell in ells])
+
+    def fourier(qperp2, qpar):
+        return amplitude * (4. * np.pi)**1.5 * rperp**2 * rpar * np.exp(-rperp**2 * qperp2 - rpar**2 * qpar**2)
+
+    return poles, fourier
+
+
+def get_synthetic_unified_windows(fields, components, seed=42, rperp=(15., 25.), rpar=(25., 40.), **kwargs):
+    """Window matrices of gaussian window correlations, as :func:`compute_fkp2_unified_covariance_window` returns them; and their Fourier transforms."""
+    from jaxpower.cov_unified_tracer2 import _get_half_terms
+    rng = np.random.RandomState(seed=seed)
+    windows, fourier = {name: {} for name in ['WW', 'WS', 'SW', 'SS']}, {name: {} for name in ['WW', 'WS', 'SW', 'SS']}
+
+    def add(name, label):
+        windows[name][label], fourier[name][label] = get_gaussian_window(rng.uniform(*rperp), rng.uniform(*rpar), amplitude=rng.uniform(0.5, 1.5), **kwargs)
+
+    for fieldx, fieldy in itertools.combinations_with_replacement(fields, 2):
+        quad = (fieldx, fieldy) * 2
+        terms = _get_half_terms(components, same=fieldx == fieldy)
+        for term1 in terms:
+            add('WS', (quad, term1))
+            add('SW', (quad, term1))
+            for term2 in terms: add('WW', (quad, term1 + term2))
+        add('SS', (quad, None))
+    trees = []
+    for name in windows:
+        labels = dict(fields=[label[0] for label in windows[name]])
+        if name != 'SS': labels.update(components=[label[1] for label in windows[name]])
+        trees.append(ObservableTree(list(windows[name].values()), **labels))
+    attrs = dict(fields=repr(fields), components=repr(components), mixing=np.ones((len(fields),) + (len(components),) * 2), single_field=False)
+    return ObservableTree(trees, types=list(windows), attrs=attrs), fourier
+
+
+def test_unified_multipoles():
+    r"""
+    The covariance of all multipoles, against that from the angular average of its definition:
+    Cov[P_l(k), P_l'(k')] = 2 (2l + 1) (2l' + 1) < L_l(mu) L_l'(mu') T(k, k') >, over the directions of k and k' (mu, mu' their cosines to the line of sight),
+    T = sum_tt' P_t(k) P_t'(k') FT[Q^WW_tt'](k - k') + sum_t [P_t(k) + P_t(k')] FT[Q^WS_t](k - k') + FT[Q^SS](k - k'), and Q the window correlations;
+    one power spectrum is taken at k, the other at k'. This involves none of the algebra (Legendre products, Bessel functions) of the implementation.
+    In particular, l goes with k and l' with k': for l != l', the covariance is not symmetric in (k, k').
+    """
+    from scipy.special import eval_legendre
+    from jaxpower.cov_unified_tracer2 import _get_half_terms
+    k = np.array([0.04, 0.06, 0.09])
+    mu, wmu = np.polynomial.legendre.leggauss(96)
+    phi = (np.arange(192) + 0.5) * 2. * np.pi / 192
+
+    def get_theory(components, edges, ells):
+        pairs = list(itertools.combinations_with_replacement(components, 2))
+        kcenter = np.mean(edges, axis=-1)
+        poles, values = [], {}
+        for ipair, pair in enumerate(pairs):
+            values[pair] = values[pair[::-1]] = [(1. + 0.3 * ipair) * amplitude * (kcenter / 0.05)**(-1. + 0.2 * ill - 0.1 * ipair) for ill, amplitude in zip(range(len(ells)), [1., 0.6, 0.2])]
+            poles.append(Mesh2SpectrumPoles([Mesh2SpectrumPole(k=kcenter, k_edges=edges, num_raw=value, ell=ell) for ell, value in zip(ells, values[pair])]))
+        return ObservableTree(poles, fields=pairs), values
+
+    def get_references(fields, components, fourier, pk, ells):
+        # WW, WS, SS, each of shape (fields, ells, k, fields, ells, k), for the fields X <= Y
+        legendre = np.array([eval_legendre(ell, mu) for ell in ells])
+        toret = np.zeros((3,) + (len(fields), len(ells), len(k)) * 2)
+        mu1, mu2 = mu[:, None, None], mu[None, :, None]
+        for ifieldx, ifieldy in itertools.combinations_with_replacement(range(len(fields)), 2):
+            quad = (fields[ifieldx], fields[ifieldy]) * 2
+            terms = _get_half_terms(components, same=ifieldx == ifieldy)
+
+            def get_pk(term, ik):
+                # P_t(k, mu), with P_cc' + P_c'c for the window W_cX W_c'X
+                factor = 2. if ifieldx == ifieldy and term[0] != term[1] else 1.
+                return factor * sum(pole[ik] * leg for pole, leg in zip(pk[term], legendre))
+
+            for (ik1, k1), (ik2, k2) in itertools.product(enumerate(k), repeat=2):
+                qperp2 = (k1 * np.sqrt(1. - mu1**2) - k2 * np.sqrt(1. - mu2**2) * np.cos(phi))**2 + (k2 * np.sqrt(1. - mu2**2) * np.sin(phi))**2
+                qpar = k1 * mu1 - k2 * mu2
+
+                def average(*funcs):
+                    # < FT[Q] > over the azimuth, for the window symmetrized over the order of its two factors
+                    return sum(func(qperp2, qpar).mean(axis=-1) for func in funcs) / len(funcs)
+
+                values = [2. * sum(get_pk(term1, ik1)[:, None] * get_pk(term2, ik2)[None, :] * average(fourier['WW'][quad, term1 + term2], fourier['WW'][quad, term2 + term1])
+                                   for term1, term2 in itertools.product(terms, repeat=2)),
+                          2. * sum((get_pk(term, ik1)[:, None] + get_pk(term, ik2)[None, :]) * average(fourier['WS'][quad, term], fourier['SW'][quad, term]) for term in terms),
+                          2. * average(fourier['SS'][quad, None])]
+                for ill1, ill2 in itertools.product(range(len(ells)), repeat=2):
+                    for value, ref in zip(values, toret):
+                        ref[ifieldx, ill1, ik1, ifieldy, ill2, ik2] = (2 * ells[ill1] + 1) * (2 * ells[ill2] + 1) * (wmu * legendre[ill1] / 2.).dot(value).dot(wmu * legendre[ill2] / 2.)
+        return toret
+
+    # jaxpower's Legendre products stop at ell = 8, so that window multipoles above are dropped: the multipoles (0, 2) of the covariance
+    # and of the power spectrum only involve those up to 8; with 4, up to 16, of a few 1e-5 for a moderate anisotropy of the window
+    for ells, kw, rtol in [((0, 2), dict(), 1e-7), ((0, 2, 4), dict(rperp=(19., 21.), rpar=(23., 27.)), 1e-4)]:
+        edges = np.column_stack([k - 0.005, k + 0.005])
+        for fields, components in [(['A'], ['a', 'b']), (['A', 'B'], ['a'])]:
+            windows, fourier = get_synthetic_unified_windows(fields, components, **kw)
+            theory, pk = get_theory(components, edges, ells)
+            covs = compute_unified_spectrum2_covariance(windows, theory, return_type='list')
+            refs = get_references(fields, components, fourier, pk, ells)
+            for name, cov, ref in zip(['WW', 'WS', 'SS'], covs, refs):
+                cov = cov.value()
+                assert np.allclose(cov, cov.T, rtol=1e-12, atol=0.)
+                cov = cov.reshape(ref.shape)
+                for ifieldx, ifieldy in itertools.combinations_with_replacement(range(len(fields)), 2):
+                    assert_close(cov[ifieldx, :, :, ifieldy], ref[ifieldx, :, :, ifieldy], rtol=rtol)
+                    # The covariance of different multipoles is not symmetric in (k, k')
+                    assert not np.allclose(ref[ifieldx, 0, :, ifieldy, 1, :], ref[ifieldx, 0, :, ifieldy, 1, :].T, rtol=1e-1, atol=0.)
+
+        # fftlog integrates over the k-bins: narrow ones; and needs separations over many decades (as in desi-clustering),
+        # with np.logspace(-2., 4., 4096) it is off by a factor of 3
+        s = np.logspace(-2., 8., 8 * 1024)
+        edges = np.column_stack([k - 0.0005, k + 0.0005])
+        fields, components = ['A'], ['a', 'b']
+        theory, pk = get_theory(components, edges, ells)
+        covs = compute_unified_spectrum2_covariance(get_synthetic_unified_windows(fields, components, **kw)[0], theory, return_type='list')
+        covs_fftlog = compute_unified_spectrum2_covariance(get_synthetic_unified_windows(fields, components, s=s, **kw)[0], theory, flags=['smooth', 'fftlog'], return_type='list')
+        for cov, cov_fftlog in zip(covs, covs_fftlog):
+            assert_close(cov_fftlog.value(), cov.value(), rtol=1e-3)
+
+
 def test_unified_fftlog():
     # Windows in the bessel basis, interpolated, and fftlog, as desi-clustering does
     mattrs, pattrs = get_test_attrs()
@@ -313,9 +459,19 @@ def test_unified_fftlog():
                                        ObservableTree([theory] * 4, fields=[('A', 'A'), ('A', 'B'), ('B', 'A'), ('B', 'B')]), flags=['smooth', 'fftlog'], return_type='list')
     windows = interpolate(compute_fkp2_unified_covariance_window([[fkp] for fkp in bins], fields=fields, split=[(42, ids)], **kw))
     covs = compute_unified_spectrum2_covariance(windows, theory, flags=['smooth', 'fftlog'], return_type='list')
-    for cov, cov_ref in zip(covs, ref):
-        assert_close(cov.value(), cov_ref.at.observable.get(fields=[('A', 'A'), ('B', 'B')]).value())
+    nells, nk = len(theory.ells), len(theory.get(0).coords('k'))
+    shape = (len(fields), nells, nk) * 2
+    for name, cov, cov_ref in zip(['WW', 'WS', 'SS'], covs, ref):
+        cov, cov_ref = cov.value().reshape(shape), cov_ref.at.observable.get(fields=[('A', 'A'), ('B', 'B')]).value().reshape(shape)
+        for (ifield1, ifield2), (ill1, ill2) in itertools.product(itertools.product(range(len(fields)), repeat=2), itertools.product(range(nells), repeat=2)):
+            block, block_ref = cov[ifield1, ill1, :, ifield2, ill2, :], cov_ref[ifield1, ill1, :, ifield2, ill2, :]
+            if name == 'WW' and ill2 != ill1:
+                # jaxpower.cov2 averages the clustering term with its transpose in (k, k'), whatever the multipoles: see test_unified_multipoles
+                assert not np.allclose(block, block.T, rtol=1e-3, atol=0.)
+                block = (block + block.T) / 2.
+            assert_close(block, block_ref)
     cov = compute_unified_spectrum2_covariance(windows, theory, flags=['smooth', 'fftlog'])
+    assert np.allclose(cov.value(), cov.value().T, rtol=1e-12, atol=0.)
     assert cov.at.observable.select(k=slice(0, None, 2)).value().shape == (cov.shape[0] // 2,) * 2
 
 
@@ -541,12 +697,13 @@ def test_unified_covariance_mocks(mode='dense', klim=(0.04, 0.2), plot=False):
     fkps = setup.get_fkps()
     theory, components, kaiser = setup.get_theory()
     windows = compute_fkp2_unified_covariance_window(fkps, **kw)
-    cov = compute_unified_spectrum2_covariance(interpolate(windows), theory, flags=['smooth', 'fftlog'])
-    assert cov.observable.fields == [(field, field) for field in fields]
+    cov_terms = compute_unified_spectrum2_covariance(interpolate(windows), theory, flags=['smooth', 'fftlog'], return_type='list')
+    assert cov_terms[0].observable.fields == [(field, field) for field in fields]
+    cov_terms = [cov.value() for cov in cov_terms]  # WW, WS, SS
+    cov = sum(cov_terms)
     # Linear bias and redshift-space distortions: two components do the same as the three tracers
     cov_components = compute_unified_spectrum2_covariance(interpolate(compute_fkp2_unified_covariance_window(fkps, components=components, **kw)), kaiser, flags=['smooth', 'fftlog'])
-    assert_close(cov_components.value(), cov.value(), rtol=1e-3)
-    cov = cov.value()
+    assert_close(cov_components.value(), cov, rtol=1e-3)
 
     # The unified catalog as one tracer, with the theory power spectrum of each bin (their mean for the cross)
     def concatenate(fkps):
@@ -596,6 +753,30 @@ def test_unified_covariance_mocks(mode='dense', klim=(0.04, 0.2), plot=False):
         print(f'correlation of P^A and P^B, ell = {ell}: mocks {ref:.4f} +- {sigma:.4f}, unified {corrcoef(cov, ell):.4f}, single tracer {corrcoef(cov_single, ell):.4f}')
         assert abs(corrcoef(cov, ell) - ref) < 0.004 + 4. * sigma
 
+    # Different multipoles at different k: D = (Cov[P_l(k_i), P_l'(k_j)] - Cov[P_l(k_j), P_l'(k_i)]) / 2, which vanishes if l = l'.
+    # jaxpower.cov2 averages the clustering term of the two (see test_unified_multipoles): compare to that too
+    shape = (len(fields), len(ells), len(k)) * 2
+    cov_symmetrized = cov_terms[0].reshape(shape).copy()
+    for (ifield1, ifield2), (ill1, ill2) in itertools.product(itertools.product(range(len(fields)), repeat=2), itertools.product(range(len(ells)), repeat=2)):
+        cov_symmetrized[ifield1, ill1, :, ifield2, ill2, :] = (cov_symmetrized[ifield1, ill1, :, ifield2, ill2, :] + cov_symmetrized[ifield1, ill1, :, ifield2, ill2, :].T) / 2.
+    cov_symmetrized = cov_symmetrized + (cov_terms[1] + cov_terms[2]).reshape(shape)
+    chi2, ndof, index = {'unified': 0., 'symmetrized': 0.}, 0, np.flatnonzero(mask)
+    for (ifield1, ifield2), (ill1, ill2), lag in itertools.product([(0, 0), (1, 1), (0, 1)], itertools.combinations(range(len(ells)), 2), [1, 2]):
+        i, j = index[:-lag], index[lag:]
+        a, b, c, d = (ifield1, ill1, i), (ifield2, ill2, j), (ifield1, ill1, j), (ifield2, ill2, i)  # D = (S_ab - S_cd) / 2
+
+        def get(matrix, x, y):
+            return matrix.reshape(shape)[x[0], x[1], x[2], y[0], y[1], y[2]]
+
+        # Cov[S_ab, S_cd] = (C_ac C_bd + C_ad C_bc) / (N - 1) for the covariance S of N mocks
+        var = (get(cov, a, b)**2 + get(cov, a, a) * get(cov, b, b) + get(cov, c, d)**2 + get(cov, c, c) * get(cov, d, d)
+               - 2. * (get(cov, a, c) * get(cov, b, d) + get(cov, a, d) * get(cov, b, c))) / (4. * (nmocks - 1))
+        for name, model in [('unified', cov), ('symmetrized', cov_symmetrized)]:
+            chi2[name] += np.sum(((get(cov_mocks, a, b) - get(cov_mocks, c, d)) / 2. - (get(model, a, b) - get(model, c, d)) / 2.)**2 / var)
+        ndof += len(i)
+    print(f'different multipoles at different k, {ndof} elements: chi2 = {chi2["unified"]:.1f}; {chi2["symmetrized"]:.1f} with the clustering term symmetrized in (k, k\')')
+    assert chi2['unified'] < ndof + 4. * np.sqrt(2. * ndof)
+
     if plot:
         from matplotlib import pyplot as plt
         blocks = [('A', 0, 'A', 0), ('B', 0, 'B', 0), ('A', 0, 'B', 0), ('A', 2, 'A', 2), ('B', 2, 'B', 2), ('A', 2, 'B', 2)]
@@ -625,6 +806,7 @@ if __name__ == '__main__':
     test_unified_tracers()
     test_unified_components()
     test_unified_overlapping_bins()
+    test_unified_multipoles()
     test_unified_fftlog()
     test_unified_mock_spectrum()
     #save_unified_mocks(mode='dense')
