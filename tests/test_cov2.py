@@ -648,6 +648,86 @@ def test_multitracer_covariance(plot=False):
     assert np.allclose(cov.value(), scov)
 
 
+def test_overlapping_bins_covariance():
+    # Two overlapping redshift (here distance) bins A, B of one catalog share the objects of their intersection:
+    # Cov[P^AA, P^BB] gets the shot noise of the shared objects, S_AB = nbar_cap w_A w_B, on top of the clustering
+    # of all A-B pairs (arXiv:1811.05714 eq. A.10 with (a, b, c, d) = (A, A, B, B))
+    from jaxpower import FKPField
+    mattrs = MeshAttrs(boxsize=1000., boxcenter=[0., 0., 1200], meshsize=32)
+    pattrs = mattrs.clone(boxsize=500.)
+    theory = get_theory(kmax=mattrs.knyq.max(), dk=0.02).get(ells=[0])
+    size = int(1e-4 * pattrs.boxsize.prod())
+    data = generate_uniform_particles(pattrs, size, seed=42).clone(attrs=mattrs)
+    randoms = generate_uniform_particles(pattrs, 20 * size, seed=84).clone(attrs=mattrs)
+
+    def distance(particles):
+        return jnp.sqrt(jnp.sum(particles.positions**2, axis=-1))
+
+    dlim = np.quantile(np.asarray(distance(randoms)), [1. / 3., 2. / 3.])
+
+    def get_fkp(dmin, dmax):
+        # Each bin is the parent catalog, with zero weight outside the bin
+        return FKPField(*[particles.clone(weights=particles.weights * ((distance(particles) >= dmin) & (distance(particles) < dmax)))
+                          for particles in [data, randoms]])
+
+    fields = [('A', 'A'), ('A', 'B'), ('B', 'A'), ('B', 'B')]
+    theories = ObservableTree([theory] * 4, fields=fields)
+
+    def get_covs(fkps, shared):
+        windows = compute_fkp2_covariance_window(fkps, fields=['A', 'B'], shared=shared, ells=(0,), interlacing=2, resampler='tsc', los='local')
+        covs = compute_spectrum2_covariance(windows, theories, return_type='list', delta=0.06)
+        return windows, [cov.value().reshape(4, len(theory.get(0).coords('k')), 4, -1) for cov in covs]  # WW, WS, SS
+
+    def assert_close(a, b, rtol=1e-5):
+        assert np.all(np.isfinite(a)) and np.all(np.isfinite(b))
+        assert np.max(np.abs(a - b)) <= rtol * max(np.max(np.abs(b)), np.max(np.abs(a))), (a, b)
+
+    # Half-overlapping bins: A = lower 2/3, B = upper 2/3 in distance
+    overlap = [get_fkp(0., dlim[1]), get_fkp(dlim[0], np.inf)]
+    windows, covs_shared = get_covs(overlap, shared=[('A', 'B')])
+    for name in ['WS', 'SW', 'SS']:
+        assert ('A', 'B', 'A', 'B') in windows.get(types=name).fields, name
+    _, covs_distinct = get_covs(overlap, shared=None)
+    for i in range(3):
+        # Auto covariances and the clustering term are unchanged
+        assert_close(covs_shared[i][0, :, 0], covs_distinct[i][0, :, 0])
+        assert_close(covs_shared[i][3, :, 3], covs_distinct[i][3, :, 3])
+    assert_close(covs_shared[0][0, :, 3], covs_distinct[0][0, :, 3])
+    # Distinct samples have no shot noise in the cross-covariance; shared objects do
+    for i in [1, 2]:
+        assert np.all(covs_distinct[i][0, :, 3] == 0.)
+        assert np.all(np.diag(covs_shared[i][0, :, 3]) > 0.)
+    # Broad-band correlation of P^AA and P^BB: V_cap / sqrt(V_A V_B) = 1 / 2
+    cov = sum(covs_shared)
+    weight = theory.get(0).coords('k')**2
+    weight = np.where(theory.get(0).coords('k') > 0.02, weight, 0.) / weight.sum()
+    corr = weight.dot(cov[0, :, 3]).dot(weight) / np.sqrt(weight.dot(cov[0, :, 0]).dot(weight) * weight.dot(cov[3, :, 3]).dot(weight))
+    assert abs(corr - 0.5) < 0.1, corr
+
+    # Identical bins: the two estimators coincide, Cov[P^AA, P^BB] = Var[P^AA]
+    _, covs = get_covs([get_fkp(0., np.inf)] * 2, shared=[('A', 'B')])
+    for i in range(3):
+        assert_close(covs[i][0, :, 3], covs[i][0, :, 0])
+        assert_close(covs[i][3, :, 3], covs[i][0, :, 0])
+
+    # Disjoint bins: no object in common, so no shot noise in the cross-covariance (and no 0 / 0)
+    _, covs = get_covs([get_fkp(0., dlim[0]), get_fkp(dlim[1], np.inf)], shared=[('A', 'B')])
+    for i in [1, 2]:
+        assert np.all(covs[i][0, :, 3] == 0.)
+
+    # Shared fields must be given as the same parent catalog
+    import pytest
+    from jaxpower import ParticleField
+
+    def cut(particles, dmax):
+        mask = np.asarray(distance(particles) < dmax)
+        return ParticleField(particles.positions[mask], particles.weights[mask], attrs=mattrs)
+
+    cut = [FKPField(*[cut(particles, dmax) for particles in [data, randoms]]) for dmax in dlim]
+    with pytest.raises(ValueError):
+        compute_fkp2_covariance_window(cut, fields=['A', 'B'], shared=[('A', 'B')], ells=(0,))
+
+
 def test_fftlog2():
     # Taken from https://github.com/eelregit/covdisc
     from mcfit import P2xi, xi2P
@@ -857,6 +937,7 @@ if __name__ == '__main__':
     #test_cutsky2_correlation_covariance(plot=True)
     #test_pre_post_covariance()
     test_multitracer_covariance()
+    test_overlapping_bins_covariance()
     #save_fkp_mocks()
     #test_fkp2_window(plot=True)
     #test_fkp2_covariance(plot=True)

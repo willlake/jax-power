@@ -91,7 +91,7 @@ class Correlation2Spectrum(object):
         return 2 * np.pi**2 / self._dlnk * (out * k**-1.5) @ jnp.asarray(M2).T
 
 
-def compute_fkp2_covariance_window(fkps, bin=None, los='local', fields=None, split=None, **kwargs):
+def compute_fkp2_covariance_window(fkps, bin=None, los='local', fields=None, split=None, shared=None, **kwargs):
     r"""
     Compute the window matrices (WW, WS, SS) for the FKP 2-point covariance.
 
@@ -100,6 +100,11 @@ def compute_fkp2_covariance_window(fkps, bin=None, los='local', fields=None, spl
     https://arxiv.org/pdf/1811.05714
     Windows are already divided by :math:`\mathcal{W}_0^2`, such that the limit of WW(s->0) is the 1 / Veff
     with Veff the volume of the survey, and the limit of SS(s->0) is 1 / (Veff * density^2).
+
+    By default, distinct fields are distinct samples, so that the shot noise :math:`S_{ab} = \bar{n}_{ab} w_a w_b`
+    vanishes for :math:`a \neq b` (arXiv:1811.05714, eq. A.1). Fields that share objects, e.g. two overlapping
+    redshift bins of one catalog, have :math:`S_{ab} \neq 0`, with :math:`\bar{n}_{ab}` the density of the
+    objects common to both: declare them with ``shared``.
 
     Parameters
     ----------
@@ -113,6 +118,17 @@ def compute_fkp2_covariance_window(fkps, bin=None, los='local', fields=None, spl
         Else, a 3-vector.
     fields : list of int or str, optional
         List of field identifiers (default: [0, 1, 2, ...]).
+    split : int or list of int, optional
+        Random seed(s), one per field, to paint each window factor from a disjoint subsample of the randoms,
+        which removes the randoms' self-pairs. Fields of a ``shared`` group are split jointly, with the seed of
+        the first field of the group.
+    shared : list of tuples, optional
+        Groups of fields that share objects, e.g. ``[('A', 'B')]`` for two overlapping redshift bins.
+        The fields of a group must be given as the same parent catalog: same particles (data and randoms),
+        in the same order, that differ only through their weights, e.g. the parent weights times the
+        indicator function of each redshift bin. The objects common to two fields are then those with nonzero
+        weight in both, which gives the shot-noise windows :math:`S_{ab}`, :math:`a \neq b`, used by
+        :func:`compute_spectrum2_covariance`.
     kwargs : dict
         Additional arguments for mesh painting, see :meth:`ParticleField.paint`.
 
@@ -148,23 +164,60 @@ def compute_fkp2_covariance_window(fkps, bin=None, los='local', fields=None, spl
         return alpha * mesh / mesh.cellsize.prod()
 
     def get_S(fkps, mask):
+        # Shot noise nbar_ab w_a w_b of the objects common to fields a and b: for a shared group, the particles
+        # are the same, and those with nonzero weight in both fields are the common ones
         randoms = [get_randoms(fkp) for fkp in fkps]
         if mask is not None:
             randoms = [randoms.clone(weights=randoms.weights * mask) for randoms in randoms]
+        weights = prod(randoms.weights for randoms in randoms)
         alpha = 1.
         if isinstance(fkps[0], FKPField):
-            alpha *= prod(fkp.data.weights for fkp in fkps).sum() / prod(randoms.weights for randoms in randoms).sum()
-        mesh = randoms[0].clone(weights=randoms[0].weights * randoms[1].weights).paint(**kwargs, out='real')
+            wsum = weights.sum()
+            # The window vanishes if the two fields have no object in common: avoid 0 / 0
+            alpha *= prod(fkp.data.weights for fkp in fkps).sum() / jnp.where(wsum == 0., 1., wsum)
+        mesh = randoms[0].clone(weights=weights).paint(**kwargs, out='real')
         return alpha * mesh / mesh.cellsize.prod()
 
     if fields is None:
         fields = list(range(len(fkps)))
+    fkps = {field: fkp for field, fkp in zip(fields, fkps, strict=True)}
+
+    def get_sizes(fkp):
+        if isinstance(fkp, FKPField):
+            return {'data': fkp.data.size, 'randoms': fkp.randoms.size}
+        return {'randoms': fkp.size}
+
+    # Fields of a shared group are the same parent catalog: identify each by the group's first field
+    parents = {field: field for field in fields}
+    if shared is not None:
+        shared = list(shared)
+        if shared and not isinstance(shared[0], (tuple, list)):
+            shared = [shared]
+        seen = []
+        for group in shared:
+            group = list(group)
+            for field in group:
+                if field not in parents:
+                    raise ValueError(f'shared field {field} is not in fields {fields}')
+                if field in seen:
+                    raise ValueError(f'field {field} appears in several shared groups; merge them into one')
+                seen.append(field)
+            for field in group[1:]:
+                sizes = [get_sizes(fkps[f]) for f in (group[0], field)]
+                if sizes[0] != sizes[1]:
+                    raise ValueError(f'shared fields {group[0]} and {field} must be given as the same parent catalog '
+                                     f'(same particles, different weights), but have sizes {sizes[0]} and {sizes[1]}')
+                parents[field] = group[0]
+
+    def shares(field1, field2):
+        # Whether fields share objects, hence have a nonzero shot-noise window
+        return parents[field1] == parents[field2]
+
     splits = None
     if split is not None:
         if not isinstance(split, list):
             split = [split]
         splits = {field: split for field, split in zip(fields, split, strict=True)}
-    fkps = {field: fkp for field, fkp in zip(fields, fkps, strict=True)}
     windows = {name: {} for name in ['WW', 'WS', 'SW', 'SS']}
     pairs = tuple(itertools.combinations_with_replacement(tuple(fields), 2))  # pairs of fields for each inner P(k)
     compute_mesh2_window = jax.jit(compute_mesh2, static_argnames=['los'])
@@ -175,9 +228,11 @@ def compute_fkp2_covariance_window(fkps, bin=None, los='local', fields=None, spl
             _fkps = [fkps[field] for field in wfield]
             masks = [None] * len(_fkps)
             if split is not None:
-                # Only for unique fields
-                seed = list({field: splits[field] for field in wfield}.values())
-                masks = split_particles(*[get_randoms(fkp) for fkp in _fkps], seed=seed, fields=list(wfield), return_masks=True)
+                # Only for unique parent catalogs: the fields of a shared group are split jointly into disjoint
+                # subsamples, such that an object common to two fields is never in two window factors
+                wparents = [parents[field] for field in wfield]
+                seed = list({parent: splits[parent] for parent in wparents}.values())
+                masks = split_particles(*[get_randoms(fkp) for fkp in _fkps], seed=seed, fields=wparents, return_masks=True)
             W0, W1 = [get_W(_fkps[0], mask=masks[0]) * get_W(_fkps[1], mask=masks[1]),
                       get_W(_fkps[2], mask=masks[2]) * get_W(_fkps[3], mask=masks[3])]
             # Normalization: int(n_{wfield0} n_{wfield2}) * int(n_{wfield1} n_{wfield3}),
@@ -190,13 +245,13 @@ def compute_fkp2_covariance_window(fkps, bin=None, los='local', fields=None, spl
                     * (get_W(_fkps[1], mask=masks[1]) * get_W(_fkps[3], mask=masks[3])).sum())
             update = dict(norm=[norm * jnp.ones_like(bin.xavg)] * len(bin.ells))
             windows['WW'][wfield] = compute_mesh2_window(W0, W1, bin=bin, los=los).clone(**update)
-            if wfield[3] == wfield[2]:
+            if shares(wfield[2], wfield[3]):
                 windows['WS'][wfield] = compute_mesh2_window(W0, get_S(_fkps[2:], masks[2]), bin=bin, los=los).clone(**update)
             del W0
-            if wfield[1] == wfield[0]:
+            if shares(wfield[0], wfield[1]):
                 windows['SW'][wfield] = compute_mesh2_window(get_S(_fkps[:2], masks[0]), W1, bin=bin, los=los).clone(**update)
             del W1
-            if wfield[1] == wfield[0] and wfield[3] == wfield[2]:
+            if shares(wfield[0], wfield[1]) and shares(wfield[2], wfield[3]):
                 windows['SS'][wfield] = compute_mesh2_window(get_S(_fkps[:2], mask=masks[0]), get_S(_fkps[2:], mask=masks[2]),
                                                              bin=bin, los=los).clone(**update)
     return ObservableTree([ObservableTree(list(windows[name].values()), fields=[tuple(wfield) for wfield in windows[name]]) for name in windows], types=list(windows))
@@ -269,6 +324,18 @@ def compute_mesh2_covariance_window(meshes, bin=None, los='local', fields=None, 
     return ObservableTree(list(window.values()), fields=[tuple(wfield) for wfield in window])
 
 
+def _sort_window_fields(fields):
+    """Canonical labels of a covariance window: the window is symmetric in each of its two pairs of fields."""
+    return tuple(sorted(fields[:2])) + tuple(sorted(fields[2:]))
+
+
+def _has_window_field(window, fields):
+    """Whether ``window`` (or a tuple of two, symmetrized as in :func:`compute_spectrum2_covariance_window_block`) holds ``fields``."""
+    if isinstance(window, tuple):
+        return _has_window_field(window[0], fields) and _has_window_field(window[1], fields[2:] + fields[:2])
+    return _sort_window_fields(fields) in [_sort_window_fields(field) for field in window.fields]
+
+
 def compute_spectrum2_covariance_window_block(window2, k1edges, k2edges, ell1, ell2,
                                               fields=None, cache=None,
                                               method='fftlog', delta=None):
@@ -325,10 +392,8 @@ def compute_spectrum2_covariance_window_block(window2, k1edges, k2edges, ell1, e
             w1 = get_window_field(window[0], fields)
             w2 = get_window_field(window[1], fields[2:] + fields[:2])
             return w1.clone(value=(w1.value() + w2.value()) / 2.)
-        def sort(field):
-            return tuple(sorted(field[:2])) + tuple(sorted(field[2:]))
-        wfields = [sort(field) for field in window.fields]
-        fields = sort(fields)
+        wfields = [_sort_window_fields(field) for field in window.fields]
+        fields = _sort_window_fields(fields)
         if fields in wfields:
             return window.get(window.fields[wfields.index(fields)])
         raise ValueError(f'{fields} not found in {window}')
@@ -406,6 +471,13 @@ def compute_spectrum2_covariance(window2, poles, delta=None, return_type=None, f
     Most accurate option: 'fftlog' in ``flags``, compute windows (:func:`compute_fkp2_covariance_window`) with arguments ``basis='bessel'``,
     and interpolate with :func:`interpolate_window_function`.
     Else, use fine :math:`s`-binning (smaller than the :math:`pi / k_\mathrm{max}`, where :math:`k_\mathrm{max}` is the maximum wavenumber of the covariance matrix).
+
+    The shot-noise terms (WS, SS) of a field combination are included whenever ``window2`` holds the corresponding windows.
+    Windows from :func:`compute_fkp2_covariance_window` hold them for pairs of identical fields, and for pairs of fields
+    that share objects, as declared with its ``shared`` argument. For instance, for two overlapping redshift bins A and B
+    of one tracer, :math:`\mathrm{Cov}[P^{AA}, P^{BB}]` gets the clustering of all A-B pairs, weighted by the window
+    :math:`W_A W_B` of the intersection, and the shot noise of the objects in the intersection.
+    Provide the cross poles ``(A, B)`` and ``(B, A)``: the clustering (without shot noise) of the parent tracer.
 
     Reference
     ---------
@@ -600,11 +672,11 @@ def compute_spectrum2_covariance(window2, poles, delta=None, return_type=None, f
                                 wj = cache_WS1[q1, ell2]
                             else:
                                 wj1 = wj2 = np.zeros((k1.size, k2.size))
-                                if window_fields[3] == window_fields[2]:
+                                if _has_window_field((WS, SW) if symmetrize else WS, window_fields):
                                     wj1 = compute_spectrum2_covariance_window_block(
                                         (WS, SW) if symmetrize else WS, k1edges, k2edges, q1, ell2,
                                         fields=window_fields, cache=cache_rebin, method='fftlog' if 'fftlog' in flags else 'bessel', delta=delta)
-                                if window_fields[1] == window_fields[0]:
+                                if _has_window_field((SW, WS) if symmetrize else SW, window_fields):
                                     wj2 = compute_spectrum2_covariance_window_block(
                                         (SW, WS) if symmetrize else SW, k1edges, k2edges, q1, ell2,
                                         fields=window_fields, cache=cache_rebin, method='fftlog' if 'fftlog' in flags else 'bessel', delta=delta)
@@ -632,11 +704,11 @@ def compute_spectrum2_covariance(window2, poles, delta=None, return_type=None, f
                                 wj = cache_WS2[ell1, q2]
                             else:
                                 wj1 = wj2 = np.zeros((k1.size, k2.size))
-                                if window_fields[3] == window_fields[2]:
+                                if _has_window_field((WS, SW) if symmetrize else WS, window_fields):
                                     wj1 = compute_spectrum2_covariance_window_block(
                                         (WS, SW) if symmetrize else WS, k1edges, k2edges, ell1, q2,
                                         fields=window_fields, cache=cache_rebin, method='fftlog' if 'fftlog' in flags else 'bessel', delta=delta)
-                                if window_fields[1] == window_fields[0]:
+                                if _has_window_field((SW, WS) if symmetrize else SW, window_fields):
                                     wj2 = compute_spectrum2_covariance_window_block(
                                         (SW, WS) if symmetrize else SW, k1edges, k2edges, ell1, q2,
                                         fields=window_fields, cache=cache_rebin, method='fftlog' if 'fftlog' in flags else 'bessel', delta=delta)
@@ -660,7 +732,7 @@ def compute_spectrum2_covariance(window2, poles, delta=None, return_type=None, f
                     else:
                         coeff *= (-1)**((ell1 - ell2) // 2)
                     wj = np.zeros((k1.size, k2.size))
-                    if window_fields[0] == window_fields[1] and window_fields[2] == window_fields[3]:
+                    if _has_window_field(SS, window_fields):
                         wj = compute_spectrum2_covariance_window_block(
                             SS, k1edges, k2edges, ell1, ell2, fields=window_fields,
                             cache=cache_rebin, method='fftlog' if 'fftlog' in flags else 'bessel', delta=delta)
