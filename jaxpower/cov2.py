@@ -648,15 +648,18 @@ def compute_spectrum2_covariance(window2, poles, delta=None, return_type=None, f
                                     (WW, WW) if symmetrize else WW, k1edges, k2edges, q1, q2,
                                     fields=window_fields, cache=cache_rebin, method='fftlog' if 'fftlog' in flags else 'bessel', delta=delta)
                                 cache_WW[q1, q2] = wj
+                            # ell1, the multipole p1 of the power spectrum and q1 of the window go with k; ell2, p2 and q2 with k':
+                            # the block is not symmetric in (k, k') if ell1 != ell2. One power spectrum is taken at k, the other at k',
+                            # each one in turn (k <=> k'): the two exchange their multipoles, not the window its wavenumbers
                             if swap:
                                 pk12 = pole1.get(p1).value()[:, None] * pole2.get(p2).value() * wj
                                 # k <=> k'
-                                pk12 += (-1)**((p1 % 2) + (p2 % 2)) * pole2.get(p2).value()[:, None] * pole1.get(p1).value() * wj.T
+                                pk12 += (-1)**((p1 % 2) + (p2 % 2)) * pole2.get(p1).value()[:, None] * pole1.get(p2).value() * wj
                                 coeff *= (-1)**((q1 + q2) // 2)
                             else:
                                 pk12 = pole1.get(p1).value()[:, None] * (-1)**(p2 % 2) * pole2.get(p2).value() * wj
                                 # k <=> k'
-                                pk12 += (-1)**(p1 % 2) * pole2.get(p2).value()[:, None] * pole1.get(p1).value() * wj.T
+                                pk12 += (-1)**(p2 % 2) * pole2.get(p1).value()[:, None] * pole1.get(p2).value() * wj
                                 coeff *= (-1)**((q1 - q2) // 2)
                             cov_WW[field][ill1][ill2] += coeff * pk12 / 2.
                     if not has_shotnoise: continue

@@ -728,6 +728,85 @@ def test_overlapping_bins_covariance():
         compute_fkp2_covariance_window(cut, fields=['A', 'B'], shared=[('A', 'B')], ells=(0,))
 
 
+def get_gaussian_window(rperp, rpar, amplitude=1., ells=tuple(range(0, 17, 2))):
+    r"""
+    Multipoles of the window correlation :math:`A \exp[-s_\perp^2 / (4 R_\perp^2) - s_\parallel^2 / (4 R_\parallel^2)]`,
+    and its Fourier transform, a function of :math:`(q_\perp^2, q_\parallel)`.
+    """
+    from scipy.special import eval_legendre
+    s = np.arange(0.25, 500., 0.5)
+    mu, wmu = np.polynomial.legendre.leggauss(256)  # the correlation is peaked along the line of sight at large separations
+    value = amplitude * np.exp(-s[:, None]**2 * ((1. - mu**2) / (4. * rperp**2) + mu**2 / (4. * rpar**2)))
+    poles = Mesh2CorrelationPoles([Mesh2CorrelationPole(s=s, num_raw=(2 * ell + 1) / 2. * value @ (wmu * eval_legendre(ell, mu)), norm=np.ones_like(s),
+                                                        volume=4. * np.pi * s**2 * 0.5, ell=ell) for ell in ells])
+
+    def fourier(qperp2, qpar):
+        return amplitude * (4. * np.pi)**1.5 * rperp**2 * rpar * np.exp(-rperp**2 * qperp2 - rpar**2 * qpar**2)
+
+    return poles, fourier
+
+
+def test_multipoles_covariance():
+    r"""
+    The clustering term of the covariance of all multipoles, for one and two fields, against the angular average of its definition:
+    Cov[P^ab_l(k), P^cd_l'(k')] = (2l + 1) (2l' + 1) < L_l(mu) L_l'(mu') [T^{ac,bd}(k, k') + T^{ad,bc}(k, k')] >, over the directions of k and k'
+    (mu, mu' their cosines to the line of sight), T^{ac,bd}(k, k') = [P^ac(k) P^bd(k') + P^bd(k) P^ac(k')] / 2 FT[Q^{ac,bd}](k - k'), Q the window correlations.
+    This involves none of the algebra (Legendre products, Bessel functions) of the implementation.
+    In particular, l goes with k and l' with k': for l != l', the covariance is not symmetric in (k, k').
+    """
+    import itertools
+    from scipy.special import eval_legendre
+    k = np.array([0.04, 0.06, 0.09])
+    edges = np.column_stack([k - 0.005, k + 0.005])
+    mu, wmu = np.polynomial.legendre.leggauss(96)
+    phi = (np.arange(192) + 0.5) * 2. * np.pi / 192
+    mu1, mu2 = mu[:, None, None], mu[None, :, None]
+
+    def sort(wfield):
+        return tuple(sorted(wfield[:2])) + tuple(sorted(wfield[2:]))
+
+    # jaxpower's Legendre products stop at ell = 8, so that window multipoles above are dropped: the multipoles (0, 2) of the covariance
+    # and of the power spectrum only involve those up to 8; with 4, up to 16, of a few 1e-5 for a moderate anisotropy of the window
+    for ells, list_fields, rperp, rpar, rtol in [((0, 2), [['a'], ['a', 'b']], (15., 25.), (25., 40.), 1e-7), ((0, 2, 4), [['a']], (19., 21.), (23., 27.), 1e-4)]:
+        legendre = np.array([eval_legendre(ell, mu) for ell in ells])
+        for fields in list_fields:
+            rng = np.random.RandomState(seed=42)
+            pairs = list(itertools.combinations_with_replacement(fields, 2))
+            windows, fourier = {}, {}
+            for wfield in [pair1 + pair2 for pair1, pair2 in itertools.product(pairs, pairs)]:
+                windows[wfield], fourier[wfield] = get_gaussian_window(rng.uniform(*rperp), rng.uniform(*rpar), amplitude=rng.uniform(0.5, 1.5))
+            pk = {}
+            for ipair, pair in enumerate(pairs):
+                pk[pair] = pk[pair[::-1]] = [(1. + 0.3 * ipair) * amplitude * (k / 0.05)**(-1. + 0.2 * ill - 0.1 * ipair) for ill, amplitude in zip(range(len(ells)), [1., 0.6, 0.2])]
+            observables = list(itertools.product(fields, repeat=2))
+            poles = ObservableTree([Mesh2SpectrumPoles([Mesh2SpectrumPole(k=k, k_edges=edges, num_raw=value, ell=ell) for ell, value in zip(ells, pk[pair])]) for pair in observables], fields=observables)
+            cov = compute_spectrum2_covariance(ObservableTree(list(windows.values()), fields=list(windows)), poles)
+            assert cov.observable.fields == observables
+            cov = cov.value().reshape((len(observables), len(ells), len(k)) * 2)
+
+            def get_pk(pair, ik):
+                return sum(pole[ik] * leg for pole, leg in zip(pk[pair], legendre))
+
+            for (io1, (a, b)), (io2, (c, d)) in itertools.combinations_with_replacement(enumerate(observables), 2):
+                # The two Wick pairings; they are the same for auto spectra
+                if b != a or d != c: pairings = [(1., [(a, c), (b, d)]), (1., [(a, d), (b, c)])]
+                else: pairings = [(2., [(a, c), (b, d)])]
+                ref = np.zeros((len(ells), len(k)) * 2)
+                for (ik1, k1), (ik2, k2) in itertools.product(enumerate(k), repeat=2):
+                    qperp2 = (k1 * np.sqrt(1. - mu1**2) - k2 * np.sqrt(1. - mu2**2) * np.cos(phi))**2 + (k2 * np.sqrt(1. - mu2**2) * np.sin(phi))**2
+                    qpar = k1 * mu1 - k2 * mu2
+                    value = 0.
+                    for factor, (pair1, pair2) in pairings:
+                        # < FT[Q] > over the azimuth, for the window symmetrized over the order of its two factors
+                        window = sum(fourier[sort(wfield)](qperp2, qpar).mean(axis=-1) for wfield in [pair1 + pair2, pair2 + pair1]) / 2.
+                        value += factor * (get_pk(pair1, ik1)[:, None] * get_pk(pair2, ik2)[None, :] + get_pk(pair2, ik1)[:, None] * get_pk(pair1, ik2)[None, :]) / 2. * window
+                    for ill1, ill2 in itertools.product(range(len(ells)), repeat=2):
+                        ref[ill1, ik1, ill2, ik2] = (2 * ells[ill1] + 1) * (2 * ells[ill2] + 1) * (wmu * legendre[ill1] / 2.).dot(value).dot(wmu * legendre[ill2] / 2.)
+                assert np.abs(cov[io1, :, :, io2] - ref).max() < rtol * np.abs(ref).max(), ((a, b), (c, d), np.abs(cov[io1, :, :, io2] - ref).max() / np.abs(ref).max())
+                # The covariance of different multipoles is not symmetric in (k, k')
+                assert not np.allclose(ref[0, :, 1, :], ref[0, :, 1, :].T, rtol=1e-1, atol=0.)
+
+
 def test_fftlog2():
     # Taken from https://github.com/eelregit/covdisc
     from mcfit import P2xi, xi2P
@@ -938,6 +1017,7 @@ if __name__ == '__main__':
     #test_pre_post_covariance()
     test_multitracer_covariance()
     test_overlapping_bins_covariance()
+    test_multipoles_covariance()
     #save_fkp_mocks()
     #test_fkp2_window(plot=True)
     #test_fkp2_covariance(plot=True)

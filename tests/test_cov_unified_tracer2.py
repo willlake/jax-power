@@ -463,13 +463,11 @@ def test_unified_fftlog():
     shape = (len(fields), nells, nk) * 2
     for name, cov, cov_ref in zip(['WW', 'WS', 'SS'], covs, ref):
         cov, cov_ref = cov.value().reshape(shape), cov_ref.at.observable.get(fields=[('A', 'A'), ('B', 'B')]).value().reshape(shape)
-        for (ifield1, ifield2), (ill1, ill2) in itertools.product(itertools.product(range(len(fields)), repeat=2), itertools.product(range(nells), repeat=2)):
-            block, block_ref = cov[ifield1, ill1, :, ifield2, ill2, :], cov_ref[ifield1, ill1, :, ifield2, ill2, :]
-            if name == 'WW' and ill2 != ill1:
-                # jaxpower.cov2 averages the clustering term with its transpose in (k, k'), whatever the multipoles: see test_unified_multipoles
-                assert not np.allclose(block, block.T, rtol=1e-3, atol=0.)
-                block = (block + block.T) / 2.
-            assert_close(block, block_ref)
+        assert_close(cov, cov_ref)
+        for (ifield1, ifield2), (ill1, ill2) in itertools.product(itertools.product(range(len(fields)), repeat=2), itertools.combinations(range(nells), 2)):
+            # The covariance of different multipoles is not symmetric in (k, k'): see test_unified_multipoles
+            block = cov[ifield1, ill1, :, ifield2, ill2, :]
+            assert not np.allclose(block, block.T, rtol=1e-3, atol=0.), name
     cov = compute_unified_spectrum2_covariance(windows, theory, flags=['smooth', 'fftlog'])
     assert np.allclose(cov.value(), cov.value().T, rtol=1e-12, atol=0.)
     assert cov.at.observable.select(k=slice(0, None, 2)).value().shape == (cov.shape[0] // 2,) * 2
@@ -754,7 +752,7 @@ def test_unified_covariance_mocks(mode='dense', klim=(0.04, 0.2), plot=False):
         assert abs(corrcoef(cov, ell) - ref) < 0.004 + 4. * sigma
 
     # Different multipoles at different k: D = (Cov[P_l(k_i), P_l'(k_j)] - Cov[P_l(k_j), P_l'(k_i)]) / 2, which vanishes if l = l'.
-    # jaxpower.cov2 averages the clustering term of the two (see test_unified_multipoles): compare to that too
+    # As a control, with the clustering term symmetrized in (k, k') at fixed (l, l') (see test_unified_multipoles), which the mocks exclude
     shape = (len(fields), len(ells), len(k)) * 2
     cov_symmetrized = cov_terms[0].reshape(shape).copy()
     for (ifield1, ifield2), (ill1, ill2) in itertools.product(itertools.product(range(len(fields)), repeat=2), itertools.product(range(len(ells)), repeat=2)):

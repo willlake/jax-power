@@ -655,10 +655,8 @@ def compute_unified_spectrum2_covariance(window2, poles, delta=None, return_type
     weighted by the windows of their intersection, and the shot noise of the objects that :math:`X` and :math:`Y` share,
     for each tracer.
 
-    For the multipoles :math:`\ell \neq \ell'`, the clustering term of :math:`\mathrm{Cov}[P_\ell(k), P_{\ell'}(k')]` is not symmetric
+    For the multipoles :math:`\ell \neq \ell'`, :math:`\mathrm{Cov}[P_\ell(k), P_{\ell'}(k')]` is not symmetric
     in :math:`(k, k')`: :math:`\ell` goes with :math:`k` and :math:`\ell'` with :math:`k'`.
-    :func:`jaxpower.cov2.compute_spectrum2_covariance` returns its average with its transpose instead, so both agree for
-    :math:`\ell = \ell'` and for :math:`k = k'` only.
 
     Parameters
     ----------
