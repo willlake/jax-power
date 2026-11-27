@@ -316,8 +316,13 @@ def create_sharded_random(func, seed, shape=(), out_specs=None, sharding_mesh=No
                 if start is None:
                     start, stop = 0, shape[axis]
                 indices.append(np.arange(start, stop))
-            intmax = np.iinfo(indices[0].dtype).max
-            assert np.prod(shape, dtype='i8') < intmax, f'array size is larger than int maximum = {intmax:d}'
+            # ids take jax's integer type: int32 unless jax_enable_x64 (not numpy's int64 of ``indices``).
+            # Beyond its range, ids would wrap and repeat (cells n and n + 2**32 share the same random numbers).
+            idtype = jax.dtypes.canonicalize_dtype(np.int64)
+            intmax = np.iinfo(idtype).max
+            if np.prod(shape, dtype='i8') - 1 > intmax:
+                raise ValueError(f'array size {np.prod(shape, dtype="i8"):d} is larger than {idtype} maximum = {intmax:d}; '
+                                 "enable jax_enable_x64 to use seed=(key, 'index')")
             return jnp.ravel_multi_index(np.meshgrid(*indices, indexing='ij'), dims=shape)
 
         if sharding_mesh.axis_names:
@@ -1424,7 +1429,12 @@ def _load(fn, names, sharding_mesh=None, mpicomm=None, **kwargs):
     elif any(fn.endswith(ext) for ext in ['h5', 'hdf5']):  # h5py
         shapes = {}
         import h5py
-        with h5py.File(fn, 'r', **kwargs) as file:
+        kw = {}
+        if h5py.get_config().mpi and mpicomm is not None:
+            kw.update(driver='mpio', comm=mpicomm)
+        # Open with MPI-IO here too (collective, all processes call _load): with the default driver, multi-node runs on Lustre
+        # read a stale, short size for large files just written with MPI-IO ("truncated file: eof = ..."), even minutes after the write.
+        with h5py.File(fn, 'r', **kw, **kwargs) as file:
             state['attrs'] = dict(file.attrs)
             if names is None:
                 names = [name for name in file.keys()]
@@ -1432,11 +1442,7 @@ def _load(fn, names, sharding_mesh=None, mpicomm=None, **kwargs):
             for name in specs:
                 shapes[name] = file[name].shape
 
-        def callback(name, index, mpicomm=mpicomm):
-            kw = {}
-            if h5py.get_config().mpi:
-                kw.update(driver='mpio', comm=mpicomm)
-
+        def callback(name, index):
             with h5py.File(fn, 'r', **kw, **kwargs) as file:
                 dset = file[name]
                 return np.asarray(dset[index])
