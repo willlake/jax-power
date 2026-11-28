@@ -158,8 +158,10 @@ def compute_fkp2_covariance_window(fkps, bin=None, los='local', fields=None, spl
 
     def get_W(fkp, mask):
         randoms = get_randoms(fkp)
+        # The randoms, or their subsample (split), are scaled to the data; or to all the randoms if there is no data
+        total = fkp.data.weights.sum() if isinstance(fkp, FKPField) else randoms.weights.sum()
         if mask is not None: randoms = randoms.clone(weights=randoms.weights * mask)
-        alpha = fkp.data.weights.sum() / randoms.weights.sum() if isinstance(fkp, FKPField) else 1.
+        alpha = total / randoms.weights.sum()
         mesh = randoms.paint(**kwargs, out='real')
         return alpha * mesh / mesh.cellsize.prod()
 
@@ -167,14 +169,15 @@ def compute_fkp2_covariance_window(fkps, bin=None, los='local', fields=None, spl
         # Shot noise nbar_ab w_a w_b of the objects common to fields a and b: for a shared group, the particles
         # are the same, and those with nonzero weight in both fields are the common ones
         randoms = [get_randoms(fkp) for fkp in fkps]
+        # The randoms, or their subsample (split), are scaled to the data; or to all the randoms if there is no data
+        if isinstance(fkps[0], FKPField): total = prod(fkp.data.weights for fkp in fkps).sum()
+        else: total = prod(randoms.weights for randoms in randoms).sum()
         if mask is not None:
             randoms = [randoms.clone(weights=randoms.weights * mask) for randoms in randoms]
         weights = prod(randoms.weights for randoms in randoms)
-        alpha = 1.
-        if isinstance(fkps[0], FKPField):
-            wsum = weights.sum()
-            # The window vanishes if the two fields have no object in common: avoid 0 / 0
-            alpha *= prod(fkp.data.weights for fkp in fkps).sum() / jnp.where(wsum == 0., 1., wsum)
+        wsum = weights.sum()
+        # The window vanishes if the two fields have no object in common: avoid 0 / 0
+        alpha = total / jnp.where(wsum == 0., 1., wsum)
         mesh = randoms[0].clone(weights=weights).paint(**kwargs, out='real')
         return alpha * mesh / mesh.cellsize.prod()
 

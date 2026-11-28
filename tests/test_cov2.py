@@ -728,6 +728,30 @@ def test_overlapping_bins_covariance():
         compute_fkp2_covariance_window(cut, fields=['A', 'B'], shared=[('A', 'B')], ells=(0,))
 
 
+def test_fkp2_window_split():
+    # Randoms given without data, split into disjoint subsamples for the window factors: each subsample stands for all the randoms
+    from jaxpower import FKPField, ParticleField
+    mattrs = MeshAttrs(meshsize=8, boxsize=80., boxcenter=[40.] * 3)
+    positions = np.repeat((np.moveaxis(np.indices((8,) * 3), 0, -1).reshape(-1, 3) + 0.1) * 10., 256, axis=0)
+    randoms = ParticleField(positions, attrs=mattrs)
+    kw = dict(edges={'step': 5., 'max': 30.}, ells=(0,), los='z', resampler='ngp', interlacing=0)
+    names = ['WW', 'WS', 'SW', 'SS']
+
+    def zero_lag(windows):
+        return np.array([float(next(iter(windows.get(types=name))).get(0).value()[0]) for name in names])
+
+    ref = compute_fkp2_covariance_window(randoms, **kw)
+    # As with data = randoms, which is scaled by the sum of the weights of the data
+    windows = [compute_fkp2_covariance_window(fkp, split=42, **kw) for fkp in [randoms, FKPField(randoms, randoms)]]
+    for name in names:  # nan: separation bins without any mesh separation
+        assert np.allclose(windows[0].get(types=name).value(), windows[1].get(types=name).value(), rtol=1e-6, atol=0., equal_nan=True), name
+    # With many randoms per cell, the subsamples give what all the randoms give (the WS and SS windows used to be 4 and 16 times larger)
+    assert np.allclose(zero_lag(windows[0]), zero_lag(ref), rtol=3e-2), zero_lag(windows[0]) / zero_lag(ref)
+    # Nothing changes without split
+    for name in names:
+        assert np.allclose(compute_fkp2_covariance_window(FKPField(randoms, randoms), **kw).get(types=name).value(), ref.get(types=name).value(), rtol=1e-6, atol=0., equal_nan=True)
+
+
 def get_gaussian_window(rperp, rpar, amplitude=1., ells=tuple(range(0, 17, 2))):
     r"""
     Multipoles of the window correlation :math:`A \exp[-s_\perp^2 / (4 R_\perp^2) - s_\parallel^2 / (4 R_\parallel^2)]`,
@@ -1017,6 +1041,7 @@ if __name__ == '__main__':
     #test_pre_post_covariance()
     test_multitracer_covariance()
     test_overlapping_bins_covariance()
+    test_fkp2_window_split()
     test_multipoles_covariance()
     #save_fkp_mocks()
     #test_fkp2_window(plot=True)

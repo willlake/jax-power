@@ -100,11 +100,12 @@ def test_unified_single_tracer():
     for cov, cov_ref in zip(covs, ref):
         assert_close(cov.value(), cov_ref.value())
     # Randoms only, split: each subsample stands for all the randoms, as with data = randoms
-    # (jaxpower.cov2 does not rescale the subsamples: its WS and SS windows are then 4 and 16 times too large)
     windows = [compute_fkp2_unified_covariance_window(randoms, split=42, **kw) for randoms in [fkp.randoms, FKPField(fkp.randoms, fkp.randoms)]]
     assert np.allclose(windows[0].attrs['norm'], windows[1].attrs['norm'], rtol=1e-6)
+    ref = compute_fkp2_covariance_window(fkp.randoms, split=42, **kw)
     for name in ['WW', 'WS', 'SW', 'SS']:
         assert_close(windows[0].get(types=name).value(), windows[1].get(types=name).value())
+        assert_close(windows[0].get(types=name).value(), ref.get(types=name).value())
     # With many randoms per cell, the subsamples give what all the randoms give
     dense = MeshAttrs(meshsize=8, boxsize=80., boxcenter=[40.] * 3)
     positions = np.repeat((np.moveaxis(np.indices((8,) * 3), 0, -1).reshape(-1, 3) + 0.1) * 10., 256, axis=0)
